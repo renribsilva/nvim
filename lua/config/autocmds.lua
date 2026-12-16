@@ -62,7 +62,28 @@ vim.api.nvim_create_autocmd("FileType", {
 })
 
 -- PlantUML
+local function find_puml_root(filepath)
+  local current = vim.fn.fnamemodify(filepath, ":p:h")
+  while current and current ~= "/" and current ~= "." do
+    if vim.fn.fnamemodify(current, ":t") == "puml" then
+      return vim.fn.fnamemodify(current, ":h"), current
+    end
+    local parent = vim.fn.fnamemodify(current, ":h")
+    if parent == current then
+      break
+    end
+    current = parent
+  end
+  return nil, nil
+end
+
 local function render_plantuml(root, file)
+  file = vim.fn.fnamemodify(vim.fn.expand(file), ":p")
+
+  if not root or root == "" then
+    root = find_puml_root(file) or "docs/mediawiki"
+  end
+
   root = vim.fn.fnamemodify(vim.fn.expand(root), ":p"):gsub("/$", "")
 
   local puml_dir = root .. "/puml"
@@ -78,17 +99,27 @@ local function render_plantuml(root, file)
     return
   end
 
-  vim.fn.mkdir(svg_dir, "p")
+  -- Garante que o arquivo está dentro de puml_dir e obtém o caminho relativo (ex: subpasta/arq.puml)
+  local puml_prefix = puml_dir .. "/"
+  local rel_file
+  if file:sub(1, #puml_prefix) == puml_prefix then
+    rel_file = file:sub(#puml_prefix + 1)
+  else
+    rel_file = vim.fn.fnamemodify(file, ":t")
+  end
 
-  local filename = vim.fn.fnamemodify(file, ":t")
-  local svg_file = svg_dir .. "/" .. filename:gsub("%.puml$", ".svg")
+  local rel_svg = rel_file:gsub("%.puml$", ".svg")
+  local svg_file = svg_dir .. "/" .. rel_svg
+  local svg_target_dir = vim.fn.fnamemodify(svg_file, ":h")
+
+  vim.fn.mkdir(svg_target_dir, "p")
 
   vim.system({
     "plantuml",
     "-tsvg",
     "-o",
-    svg_dir,
-    filename,
+    svg_target_dir,
+    rel_file,
   }, {
     cwd = puml_dir,
     text = true,
@@ -102,7 +133,7 @@ local function render_plantuml(root, file)
         return
       end
 
-      vim.notify("Diagrama atualizado: " .. filename, vim.log.levels.INFO)
+      vim.notify("Diagrama atualizado: " .. rel_file, vim.log.levels.INFO)
 
       vim.system({ "firefox", svg_file }, { detach = true })
     end)
@@ -110,8 +141,8 @@ local function render_plantuml(root, file)
 end
 
 vim.api.nvim_create_user_command("PlantumlPreview", function(opts)
-  local root = opts.args ~= "" and opts.args or "docs/create-account"
   local file = vim.api.nvim_buf_get_name(0)
+  local root = opts.args ~= "" and opts.args or nil
 
   render_plantuml(root, file)
 end, {
@@ -119,16 +150,27 @@ end, {
   complete = "dir",
 })
 
--- Regenera somente o diagrama editado ao salvar.
+-- Regenera somente o diagrama editado ao salvar (suporta subpastas dentro de puml/).
 vim.api.nvim_create_autocmd("BufWritePost", {
   pattern = "*.puml",
   callback = function()
     local file = vim.api.nvim_buf_get_name(0)
-    local puml_dir = vim.fn.fnamemodify(file, ":h")
+    local root = find_puml_root(file)
 
-    if vim.fn.fnamemodify(puml_dir, ":t") == "puml" then
-      local root = vim.fn.fnamemodify(puml_dir, ":h")
+    if root then
       render_plantuml(root, file)
     end
+  end,
+})
+
+-- Clipboard via OSC 52 (SSH)
+vim.opt.clipboard = "unnamedplus"
+local osc52 = require("vim.ui.clipboard.osc52")
+vim.api.nvim_create_autocmd("TextYankPost", {
+  callback = function()
+    local contents = vim.v.event.regcontents
+
+    osc52.copy("+")(contents)
+    osc52.copy("*")(contents)
   end,
 })

@@ -3,3 +3,4 @@
 -- Add any additional options here
 vim.opt.clipboard = "unnamedplus"
 vim.opt.mouse = ""
+vim.g.lazyvim_prettier_needs_config = true
