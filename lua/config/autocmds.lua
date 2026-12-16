@@ -162,3 +162,44 @@ vim.api.nvim_create_autocmd("BufWritePost", {
     end
   end,
 })
+
+-- Clipboard remoto via túnel SSH
+vim.api.nvim_create_autocmd("TextYankPost", {
+  callback = function()
+    local contents = vim.v.event.regcontents
+
+    if not contents then
+      return
+    end
+
+    local lines
+
+    if type(contents) == "string" then
+      lines = { contents }
+    else
+      lines = contents
+    end
+
+    local text = table.concat(lines, "\n")
+
+    if vim.v.event.regtype == "V" then
+      text = text .. "\n"
+    end
+
+    local job = vim.fn.jobstart({
+      "nc",
+      "-N",
+      "127.0.0.1",
+      "8765",
+    }, {
+      stdin = "pipe",
+    })
+
+    if job <= 0 then
+      return
+    end
+
+    vim.fn.chansend(job, text)
+    vim.fn.chanclose(job, "stdin")
+  end,
+})
