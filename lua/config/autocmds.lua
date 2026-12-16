@@ -203,3 +203,35 @@ vim.api.nvim_create_autocmd("TextYankPost", {
     vim.fn.chanclose(job, "stdin")
   end,
 })
+
+-- Colagem do clipboard local via túnel SSH
+local function paste_remote_clipboard(before)
+  local text = vim.fn.system({
+    "nc",
+    "-N",
+    "127.0.0.1",
+    "8766",
+  })
+
+  if vim.v.shell_error ~= 0 then
+    vim.notify("Não foi possível acessar o clipboard local", vim.log.levels.ERROR)
+    return
+  end
+
+  if text == "" then
+    return
+  end
+
+  vim.fn.setreg('"', text, "v")
+
+  local count = vim.v.count1
+  vim.cmd.normal({ args = { tostring(count) .. (before and "P" or "p") }, bang = true })
+end
+
+vim.keymap.set("n", "p", function()
+  paste_remote_clipboard(false)
+end, { desc = "Colar do clipboard local" })
+
+vim.keymap.set("n", "P", function()
+  paste_remote_clipboard(true)
+end, { desc = "Colar do clipboard local antes" })
