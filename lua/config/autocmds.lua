@@ -164,13 +164,24 @@ vim.api.nvim_create_autocmd("BufWritePost", {
 })
 
 -- Clipboard via OSC 52 (SSH)
-vim.opt.clipboard = "unnamedplus"
-local osc52 = require("vim.ui.clipboard.osc52")
+vim.o.clipboard = "unnamedplus"
 vim.api.nvim_create_autocmd("TextYankPost", {
   callback = function()
-    local contents = vim.v.event.regcontents
+    -- vim.highlight.on_yank()
 
-    osc52.copy("+")(contents)
-    osc52.copy("*")(contents)
+    local contents = vim.v.event.regcontents
+    if not contents then
+      return
+    end
+
+    if type(contents) == "string" then
+      contents = { contents }
+    end
+
+    local copy_to_unnamedplus = require("vim.ui.clipboard.osc52").copy("+")
+    copy_to_unnamedplus(contents)
+
+    local copy_to_unnamed = require("vim.ui.clipboard.osc52").copy("*")
+    copy_to_unnamed(contents)
   end,
 })
