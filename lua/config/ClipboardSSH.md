@@ -10,7 +10,7 @@ O conteúdo copiado deve ficar disponível para:
 - Colar no Neovim local com `p`.
 - Colar em qualquer outro aplicativo que utilize o clipboard do sistema.
 
-A solução deve preservar o ambiente atual, sem exigir a troca do terminal Ptyxis ou a utilização do tmux.
+A solução preserva o ambiente atual, sem exigir a troca do terminal Ptyxis ou a utilização do tmux.
 
 ## 2. Ambiente
 
@@ -20,13 +20,15 @@ A solução deve preservar o ambiente atual, sem exigir a troca do terminal Ptyx
 - Sessão gráfica: Wayland.
 - Terminal: Ptyxis.
 - Editor: Neovim com LazyVim.
-- Clipboard: `wl-copy`.
+- Clipboard: `wl-copy` e `wl-paste`.
 - Comunicação: OpenBSD Netcat (`nc`).
+- Gerenciamento dos processos: `systemd --user`.
 
-Dependências verificadas:
+Dependências:
 
 ```bash
 command -v wl-copy
+command -v wl-paste
 command -v nc
 ```
 
@@ -34,6 +36,7 @@ Resultados:
 
 ```text
 /usr/bin/wl-copy
+/usr/bin/wl-paste
 /usr/bin/nc
 ```
 
@@ -43,6 +46,7 @@ Resultados:
 - Editor: Neovim com LazyVim.
 - Usuário: `renato`.
 - Host: `servidor`.
+- Endereço Tailscale: `100.80.25.28`.
 
 Conexão habitual:
 
@@ -54,87 +58,134 @@ ssh renato@servidor
 
 A solução utiliza encaminhamento reverso de portas SSH (`RemoteForward`) para transportar o conteúdo copiado no servidor até o notebook.
 
+O funcionamento é dividido em dois serviços independentes no notebook:
+
+1. `clipboard-receiver.service`: recebe os dados e atualiza o clipboard do Wayland.
+2. `clipboard-tunnel.service`: mantém o túnel SSH aberto e tenta restabelecê-lo automaticamente em caso de falha.
+
 Fluxo:
 
 ```text
 NOTEBOOK (Ubuntu / Wayland)
 │
-├── Ptyxis
+├── systemd --user
+│   │
+│   ├── clipboard-receiver.service
+│   │   └── nc -l 127.0.0.1 8765
+│   │       └── wl-copy
+│   │
+│   └── clipboard-tunnel.service
+│       └── ssh -NT servidor
+│           │
+│           │ RemoteForward 8765
+│           │
+│           ▼
 │
-├── Receptor Netcat
-│   └── nc -l 127.0.0.1 8765
+└──────────────────────────────────────
+                 SSH
+┌──────────────────────────────────────
 │
-├── wl-copy
-│   └── Clipboard do Ubuntu
-│
-└── SSH
-    │
-    │ RemoteForward 8765
-    │
-    ▼
 SERVIDOR REMOTO
 │
-├── SSH
+├── Porta 127.0.0.1:8765
 │
-├── Neovim / LazyVim
-│
-└── TextYankPost
+└── Neovim / LazyVim
     │
-    └── nc 127.0.0.1 8765
+    └── TextYankPost
         │
-        └── Envia o conteúdo copiado
+        └── nc -N 127.0.0.1 8765
+            └── Envia o conteúdo copiado
 ```
 
-O SSH transporta os dados pelo túnel criptografado. O `wl-copy` recebe o conteúdo no notebook e atualiza o clipboard do Wayland.
+O SSH transporta os dados pelo túnel criptografado. O Netcat recebe o conteúdo no notebook e o encaminha para `wl-copy`, que atualiza o clipboard do Wayland.
 
 ## 4. Configuração do notebook
 
-### 4.1. Criar o diretório de scripts
+### 4.1. Dependências
+
+Verificar a disponibilidade dos programas:
 
 ```bash
-mkdir -p ~/.local/bin
+command -v wl-copy
+command -v wl-paste
+command -v nc
 ```
 
-### 4.2. Receptor do clipboard
+O ambiente utiliza OpenBSD Netcat, que suporta as opções empregadas nesta configuração.
 
-O notebook precisa manter um processo aguardando conexões do servidor.
-
-Comando utilizado:
+### 4.2. Criar o diretório dos serviços
 
 ```bash
-while true; do
-    nc -l 127.0.0.1 8765 | wl-copy
-done
+mkdir -p ~/.config/systemd/user
 ```
 
-Esse processo:
+### 4.3. Criar o serviço receptor
 
-1. Aguarda uma conexão na porta `8765`.
-2. Recebe o conteúdo enviado pelo servidor.
-3. Encaminha os dados para `wl-copy`.
-4. Aguarda a próxima conexão.
+Arquivo:
 
-O receptor deve permanecer ativo durante a sessão SSH.
+```text
+~/.config/systemd/user/clipboard-receiver.service
+```
 
-# 5. Configuração SSH
+Conteúdo:
 
-O encaminhamento reverso de portas precisa ser configurado na máquina local (notebook), pois é ela que inicia a conexão SSH com o servidor.
+```ini
+[Unit]
+Description=SSH Remote Clipboard Receiver
+After=graphical-session.target
 
-Para evitar informar manualmente os parâmetros do túnel a cada conexão, utilizamos o arquivo de configuração do OpenSSH:
+[Service]
+Type=simple
+ExecStart=/bin/bash -c 'while true; do /usr/bin/nc -l 127.0.0.1 8765 | /usr/bin/wl-copy; done'
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=default.target
+```
+
+Funcionamento:
+
+1. Aguarda conexões na porta local `8765`.
+2. Recebe os dados enviados pelo servidor.
+3. Encaminha o conteúdo para `wl-copy`.
+4. Aguarda uma nova conexão.
+5. Reinicia o processo caso ele seja encerrado inesperadamente.
+
+O Netcat escuta exclusivamente em `127.0.0.1`, não expondo a porta na rede local.
+
+### 4.4. Ativar o receptor
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now clipboard-receiver.service
+```
+
+Verificar:
+
+```bash
+systemctl --user status clipboard-receiver.service
+```
+
+Estado esperado:
+
+```text
+Active: active (running)
+```
+
+O serviço é iniciado automaticamente no login do usuário.
+
+## 5. Configuração SSH
+
+O encaminhamento reverso é configurado na máquina local, pois é o notebook que inicia a conexão SSH com o servidor.
+
+Arquivo:
 
 ```text
 ~/.ssh/config
 ```
 
-### 5.1. Configurar o arquivo SSH
-
-No notebook, abrir:
-
-```bash
-nvim ~/.ssh/config
-```
-
-Adicionar o seguinte bloco:
+Configuração utilizada:
 
 ```sshconfig
 Host servidor
@@ -143,42 +194,110 @@ Host servidor
     RemoteForward 8765 127.0.0.1:8765
 ```
 
-Descrição das opções:
+Descrição:
 
-- `Host servidor`: define o apelido utilizado para identificar a conexão.
-- `HostName 100.80.25.28`: informa o endereço Tailscale do servidor remoto.
-- `User renato`: define o usuário utilizado na autenticação SSH.
-- `RemoteForward 8765 127.0.0.1:8765`: estabelece o encaminhamento reverso da porta `8765` do servidor para a porta `8765` do notebook.
+- `Host servidor`: identifica a conexão pelo apelido.
+- `HostName`: endereço Tailscale do servidor.
+- `User`: usuário utilizado na autenticação.
+- `RemoteForward`: disponibiliza a porta `8765` no servidor e encaminha as conexões para `127.0.0.1:8765` no notebook.
 
-Caso o arquivo já possua um bloco `Host servidor`, basta acrescentar a diretiva `RemoteForward` ao bloco existente, evitando configurações duplicadas.
+Caso já exista um bloco `Host servidor`, acrescentar as diretivas necessárias ao bloco existente, evitando configurações duplicadas.
 
-### 5.2. Utilização
+### 5.1. Funcionamento do RemoteForward
 
-Depois de configurar o arquivo, não será mais necessário informar manualmente o encaminhamento de portas.
+A diretiva:
 
-A conexão habitual:
-
-```bash
-ssh renato@servidor
+```sshconfig
+RemoteForward 8765 127.0.0.1:8765
 ```
 
-continuará funcionando normalmente, mas agora estabelecerá automaticamente o túnel necessário para o clipboard remoto.
+estabelece o encaminhamento reverso:
 
-### 5.3. Relação com o receptor local
+- Porta de escuta: `127.0.0.1:8765` no servidor.
+- Destino: `127.0.0.1:8765` no notebook.
 
-O `RemoteForward` não inicia o receptor `nc` no notebook.
+O receptor local precisa estar ativo antes de receber os dados.
 
-Portanto, o processo abaixo ainda precisa estar ativo na máquina local:
+### 5.2. Observação sobre conexões SSH adicionais
 
-```bash
-while true; do
-    nc -l 127.0.0.1 8765 | wl-copy
-done
+O túnel permanente mantém a porta remota `8765` ocupada.
+
+Se outra conexão SSH tentar estabelecer o mesmo `RemoteForward`, poderá apresentar:
+
+```text
+Warning: remote port forwarding failed for listen port 8765
 ```
 
-A automatização desse processo é tratada separadamente na seção de pendências.
+Isso indica uma tentativa de reservar uma porta que já está sendo utilizada. O túnel mantido pelo serviço continua sendo o responsável pelo encaminhamento.
 
-## 6. Configuração do LazyVim no servidor
+## 6. Configuração do túnel SSH permanente
+
+### 6.1. Criar o serviço
+
+Arquivo:
+
+```text
+~/.config/systemd/user/clipboard-tunnel.service
+```
+
+Conteúdo:
+
+```ini
+[Unit]
+Description=SSH Remote Clipboard Tunnel
+After=network-online.target clipboard-receiver.service
+Wants=network-online.target
+Requires=clipboard-receiver.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ssh -NT servidor
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+Funcionamento:
+
+- `-N`: não executa comandos remotos.
+- `-T`: não aloca terminal.
+- `servidor`: utiliza as configurações de `~/.ssh/config`.
+- `Restart=always`: reinicia o processo quando ele termina.
+- `RestartSec=5`: aguarda cinco segundos antes de tentar novamente.
+- `Requires`: associa o funcionamento do túnel ao serviço receptor.
+
+O serviço mantém uma conexão SSH independente dos terminais interativos.
+
+### 6.2. Ativar o túnel
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now clipboard-tunnel.service
+```
+
+Verificar:
+
+```bash
+systemctl --user status clipboard-tunnel.service
+```
+
+Estado esperado:
+
+```text
+Active: active (running)
+```
+
+Consultar os registros:
+
+```bash
+journalctl --user -u clipboard-tunnel.service -n 30 --no-pager
+```
+
+**Importante:** o estado `active (running)` sozinho não garante que o encaminhamento reverso foi estabelecido. É necessário verificar também a porta remota.
+
+## 7. Configuração do LazyVim no servidor
 
 Arquivo:
 
@@ -198,7 +317,14 @@ vim.api.nvim_create_autocmd("TextYankPost", {
       return
     end
 
-    local lines = type(contents) == "string" and { contents } or contents
+    local lines
+
+    if type(contents) == "string" then
+      lines = { contents }
+    else
+      lines = contents
+    end
+
     local text = table.concat(lines, "\n")
 
     if vim.v.event.regtype == "V" then
@@ -230,18 +356,18 @@ O evento `TextYankPost` é executado após uma operação de yank.
 
 O callback:
 
-1. Obtém o conteúdo copiado por meio de `vim.v.event.regcontents`.
+1. Obtém o conteúdo por meio de `vim.v.event.regcontents`.
 2. Normaliza o conteúdo para uma lista de linhas.
 3. Preserva a quebra de linha em operações linewise (`V`).
 4. Inicia o Netcat.
 5. Envia o conteúdo para a porta `8765` do servidor.
 6. Fecha a entrada do processo para finalizar o envio.
 
-O SSH transporta esses dados até o notebook.
+O SSH transporta os dados até o notebook.
 
 **Importante:** não é necessário configurar OSC 52 nesse fluxo.
 
-## 7. Configuração do LazyVim no notebook
+## 8. Configuração do LazyVim no notebook
 
 Arquivo:
 
@@ -257,100 +383,194 @@ vim.opt.clipboard = "unnamedplus"
 
 Essa configuração permite que o Neovim local utilize o clipboard do sistema operacional.
 
-Como o notebook utiliza Wayland e possui `wl-copy`, o conteúdo recebido do servidor poderá ser utilizado normalmente pelo Neovim local.
+Como o notebook utiliza Wayland, o Neovim local pode acessar o conteúdo recebido por meio de `wl-copy`.
 
-## 8. Testes realizados
+## 9. Testes e validações
 
-### Teste 1 — Verificação do clipboard
-
-No notebook:
-
-```bash
-echo "$XDG_SESSION_TYPE"
-command -v wl-copy
-command -v nc
-```
-
-Resultado:
-
-```text
-wayland
-/usr/bin/wl-copy
-/usr/bin/nc
-```
-
-### Teste 2 — Receptor local
+### 9.1. Teste do clipboard local
 
 No notebook:
 
 ```bash
-while true; do
-    nc -l 127.0.0.1 8765 | wl-copy
-done
+printf 'teste clipboard' | wl-copy
+wl-paste
 ```
 
-### Teste 3 — Conexão SSH com encaminhamento
-
-```bash
-ssh -R 8765:127.0.0.1:8765 renato@servidor
-```
-
-### Teste 4 — Envio de conteúdo
-
-Dentro do servidor:
-
-```bash
-printf 'Teste de clipboard SSH' | nc -N 127.0.0.1 8765
-```
-
-Resultado observado no notebook:
+Resultado esperado:
 
 ```text
-Teste de clipboard SSH
+teste clipboard
 ```
 
-**Conclusão:** o encaminhamento SSH e a integração com `wl-copy` foram testados com sucesso.
+**Resultado:** aprovado.
 
-## 9. Utilização esperada
+### 9.2. Teste do receptor
 
-Depois de concluída a configuração:
+No notebook, verificar:
 
-| Operação | Resultado |
-|---|---|
-| `yy` no Neovim remoto | Copia a linha para o notebook |
-| `y` no Neovim remoto | Copia a seleção para o notebook |
-| `Ctrl + Shift + V` no Ubuntu | Cola o conteúdo remoto |
-| `p` no Neovim local | Cola o conteúdo remoto |
+```bash
+ss -ltnp | grep 8765
+```
 
-## 10. Limitações e considerações
+Resultado observado:
 
-- O receptor precisa estar ativo no notebook.
-- O encaminhamento SSH precisa estar estabelecido.
-- O conteúdo é transportado pela conexão SSH criptografada.
-- O mecanismo não depende de OSC 52.
-- Não é necessário instalar outro terminal.
-- Não é necessário utilizar tmux.
-- O mecanismo atual envia os yanks realizados no Neovim remoto para o clipboard local, independentemente do registrador utilizado.
+```text
+LISTEN 0 1 127.0.0.1:8765
+```
 
-## 11. Pendências
+**Resultado:** aprovado.
 
-1. Criar e testar `~/.ssh/config` com `RemoteForward`.
-2. Automatizar a inicialização do receptor no notebook.
-3. Garantir que o receptor não seja iniciado em duplicidade.
-4. Testar o comportamento com seleções characterwise, linewise e blockwise.
-5. Testar yanks de arquivos maiores.
-6. Verificar o comportamento quando a conexão SSH é interrompida.
-7. Testar a integração completa com `p` no Neovim local.
-8. Avaliar tratamento de erros e disponibilidade do receptor.
+### 9.3. Teste direto do servidor
 
-## 12. Resultado pretendido
+No servidor:
 
-Manter o fluxo habitual de trabalho:
+```bash
+printf 'Teste direto do servidor' | nc -N 127.0.0.1 8765
+```
+
+No notebook:
+
+```bash
+wl-paste
+```
+
+Resultado observado:
+
+```text
+Teste direto do servidor
+```
+
+**Resultado:** aprovado.
+
+### 9.4. Teste do Neovim remoto
+
+No Neovim do servidor, copiar uma linha:
+
+```vim
+yy
+```
+
+No notebook:
+
+```bash
+wl-paste
+```
+
+Resultado observado:
+
+```text
+# Email Service
+```
+
+**Resultado:** aprovado.
+
+### 9.5. Teste do serviço receptor
+
+```bash
+systemctl --user status clipboard-receiver.service
+```
+
+Resultado observado:
+
+```text
+Active: active (running)
+```
+
+**Resultado:** aprovado.
+
+### 9.6. Teste do túnel permanente
+
+```bash
+systemctl --user status clipboard-tunnel.service
+```
+
+Resultado observado:
+
+```text
+Active: active (running)
+```
+
+**Resultado:** aprovado.
+
+### 9.7. Verificação da porta remota
+
+No servidor:
+
+```bash
+ss -ltn | grep 8765
+```
+
+Resultado observado:
+
+```text
+LISTEN 0 4096 127.0.0.1:8765 0.0.0.0:*
+```
+
+**Resultado:** aprovado. O encaminhamento reverso está estabelecido.
+
+### 9.8. Teste de persistência
+
+Foi iniciado o procedimento para verificar o comportamento após fechar uma sessão SSH interativa.
+
+O objetivo é confirmar que o túnel mantido pelo serviço independente continua funcionando.
+
+**Resultado:** ainda em validação.
+
+## 10. Utilização
+
+Depois da configuração, não é necessário iniciar manualmente o receptor ou o túnel.
+
+Os serviços são iniciados automaticamente no login do Ubuntu.
+
+A utilização habitual permanece:
 
 ```bash
 ssh renato@servidor
 ```
 
-Sem comandos adicionais para iniciar o túnel ou o receptor.
+No Neovim remoto:
 
-O objetivo final é tornar transparente a comunicação entre o clipboard do Neovim remoto e o clipboard do Ubuntu local.
+| Operação | Resultado |
+|---|---|
+| `yy` | Copia a linha para o clipboard local |
+| `y` | Copia a seleção para o clipboard local |
+| `Ctrl + Shift + V` no Ubuntu | Cola o conteúdo recebido |
+| `p` no Neovim local | Cola o conteúdo recebido |
+
+## 11. Limitações e considerações
+
+- O notebook precisa estar ligado e com a sessão do usuário ativa.
+- O receptor depende da disponibilidade do Wayland e do `wl-copy`.
+- O túnel depende de uma conexão SSH funcional.
+- O conteúdo é transportado pela conexão SSH criptografada.
+- O mecanismo não depende de OSC 52.
+- Não é necessário utilizar tmux.
+- Não é necessário trocar o terminal Ptyxis.
+- O receptor escuta exclusivamente em `127.0.0.1`.
+- O túnel permanente utiliza a porta remota `8765`.
+- Uma segunda conexão SSH que tente reservar a mesma porta poderá receber um aviso de falha no encaminhamento.
+- O callback atual trata explicitamente a quebra de linha para operações linewise. O comportamento de seleções blockwise ainda precisa ser validado.
+- O mecanismo envia os yanks realizados no Neovim remoto para o clipboard local, independentemente do registrador utilizado.
+
+## 12. Pendências
+
+1. Concluir o teste de persistência após fechar uma sessão SSH interativa.
+2. Testar a reconexão automática após interrupção da conexão SSH.
+3. Testar seleções characterwise, linewise e blockwise.
+4. Testar yanks de arquivos maiores.
+5. Testar a integração completa com `p` no Neovim local.
+6. Avaliar tratamento de erros e disponibilidade do receptor.
+7. Avaliar o comportamento dos serviços após suspensão e retomada do notebook.
+
+## 13. Resultado
+
+A integração entre o Neovim remoto e o clipboard do Ubuntu local está funcionando.
+
+A inicialização automática foi configurada com dois serviços `systemd --user`:
+
+- `clipboard-receiver.service`: mantém o receptor local disponível.
+- `clipboard-tunnel.service`: mantém o encaminhamento SSH ativo e tenta restabelecer a conexão em caso de falha.
+
+Os testes de envio direto e de yank no Neovim remoto foram concluídos com sucesso.
+
+O objetivo é manter o fluxo habitual de trabalho, sem precisar iniciar manualmente processos adicionais para utilizar o clipboard remoto.
